@@ -1,0 +1,36 @@
+<node>
+  <interface name="org.freedesktop.ModemManager1.Modem.Pecm30.Ims">
+    <annotation name="org.gtk.GDBus.C.Name" value="Ims"/>
+    <method name="GetStatus">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Start">
+      <arg name="profile" type="s" direction="in"/>
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Stop">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Refresh">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="InspectProvisioning">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="InspectTransport">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="InspectConfiguration">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="InspectSmsPolicy">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="PrepareShutdown">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Recover">
+      <arg name="status" type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+</node>

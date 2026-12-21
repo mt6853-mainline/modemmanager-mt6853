@@ -1,0 +1,484 @@
+#!/bin/bash
+set -u
+
+card=mt6853mt6359
+headphone_sink=alsa_output.platform-sound.HiFi__Headphone__sink
+earpiece_sink=alsa_output.platform-sound.HiFi__Earpiece__sink
+speaker_sink=alsa_output.platform-sound.HiFi__Speaker__sink
+mic_source=alsa_input.platform-sound.HiFi__Mic__source
+headset_source=alsa_input.platform-sound.HiFi__Headset__source
+hw_capture_node=alsa_input.hw_0_10
+
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+headset_pidfile=$runtime_dir/pecm30-headset-mic.pid
+headset_log=$runtime_dir/pecm30-headset-mic.log
+
+applied_jack=
+applied_route=
+applied_profile=
+hp=
+mic=
+running=
+headset_loop_pid=
+route_guard_directory=/run/pecm30-audio
+route_guard_file=$route_guard_directory/route.lock
+route_guard_open=0
+route_guard_directory_metadata=
+route_guard_file_metadata=
+route_guard_audio_gid=
+media_paused=0
+media_write_failed=0
+
+media_guard_metadata() {
+	local directory_metadata file_metadata named_metadata
+
+	[ ! -L "$route_guard_directory" ] && [ ! -L "$route_guard_file" ] || return 1
+	directory_metadata=$(stat -Lc '%f %u %g %h %s %d:%i' "$route_guard_directory" 2>/dev/null) || return 1
+	file_metadata=$(stat -Lc '%f %u %g %h %s %d:%i' /proc/self/fd/9 2>/dev/null) || return 1
+	named_metadata=$(stat -Lc '%f %u %g %h %s %d:%i' "$route_guard_file" 2>/dev/null) || return 1
+	case "$directory_metadata" in "41e8 0 $route_guard_audio_gid "*) ;; *) return 1 ;; esac
+	case "$file_metadata" in "81a0 0 $route_guard_audio_gid 1 0 "*) ;; *) return 1 ;; esac
+	[ "$file_metadata" = "$named_metadata" ] || return 1
+	if [ -n "$route_guard_directory_metadata" ]; then
+		[ "$directory_metadata" = "$route_guard_directory_metadata" ] || return 1
+		[ "$file_metadata" = "$route_guard_file_metadata" ] || return 1
+	else
+		route_guard_directory_metadata=$directory_metadata
+		route_guard_file_metadata=$file_metadata
+	fi
+}
+
+media_guard_acquire() {
+	if [ "$route_guard_open" = 0 ]; then
+		route_guard_audio_gid=$(getent group audio | cut -d: -f3)
+		case "$route_guard_audio_gid" in ''|*[!0-9]*) return 1 ;; esac
+		[ -f "$route_guard_file" ] && [ ! -L "$route_guard_file" ] || return 1
+		exec 9<"$route_guard_file" || return 1
+		route_guard_open=1
+	fi
+	if ! media_guard_metadata; then
+		exec 9<&-
+		route_guard_open=0
+		return 1
+	fi
+	flock --shared --nonblock 9 || return 1
+	if ! media_guard_metadata; then
+		flock --unlock 9
+		return 1
+	fi
+}
+
+media_guard_release() {
+	flock --unlock 9
+}
+
+target_reservation_name() {
+	local card_path card_id card_index found=
+
+	for card_path in /sys/class/sound/card[0-9]*/id; do
+		[ -r "$card_path" ] || continue
+		read -r card_id <"$card_path"
+		[ "$card_id" = "$card" ] || continue
+		[ -z "$found" ] || return 1
+		card_index=${card_path%/id}
+		card_index=${card_index##*/card}
+		case "$card_index" in ''|*[!0-9]*) return 1 ;; esac
+		found=org.freedesktop.ReserveDevice1.Audio$card_index
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
+
+media_owner_is_wireplumber() {
+	local owner_response owner_after reservation_owner pid_response owner_pid wireplumber_pid reservation_name
+
+	reservation_name=$(target_reservation_name) || return 1
+	owner_response=$(busctl --user --timeout=1 call org.freedesktop.DBus /org/freedesktop/DBus \
+		org.freedesktop.DBus GetNameOwner s "$reservation_name" 2>/dev/null) || return 1
+	[[ "$owner_response" =~ ^s\ \"(:[0-9]+\.[0-9]+)\"$ ]] || return 1
+	reservation_owner=${BASH_REMATCH[1]}
+	pid_response=$(busctl --user --timeout=1 call org.freedesktop.DBus /org/freedesktop/DBus \
+		org.freedesktop.DBus GetConnectionUnixProcessID s "$reservation_owner" 2>/dev/null) || return 1
+	[[ "$pid_response" =~ ^u\ ([0-9]+)$ ]] || return 1
+	owner_pid=${BASH_REMATCH[1]}
+	wireplumber_pid=$(timeout 2 systemctl --user show wireplumber.service -p MainPID --value 2>/dev/null) || return 1
+	[[ "$wireplumber_pid" =~ ^[0-9]+$ ]] && [ "$wireplumber_pid" != 0 ] && [ "$owner_pid" = "$wireplumber_pid" ] || return 1
+	owner_after=$(busctl --user --timeout=1 call org.freedesktop.DBus /org/freedesktop/DBus \
+		org.freedesktop.DBus GetNameOwner s "$reservation_name" 2>/dev/null) || return 1
+	[ "$owner_after" = "$owner_response" ] && [ "$(target_reservation_name)" = "$reservation_name" ]
+}
+
+media_allowed() {
+	local result=0
+
+	media_guard_acquire || return 1
+	media_owner_is_wireplumber || result=1
+	media_guard_release || result=1
+	return "$result"
+}
+
+pause_media() {
+	media_paused=1
+	applied_route=
+	applied_profile=
+	stop_headset_loop
+}
+
+ctl() {
+	local result=0
+
+	if ! media_guard_acquire; then
+		media_paused=1
+		media_write_failed=1
+		return 1
+	fi
+	if media_owner_is_wireplumber; then
+		amixer -c "$card" cset name="$1" "$2" >/dev/null 2>&1 || result=1
+	else
+		media_paused=1
+		result=1
+	fi
+	media_guard_release || result=1
+	if [ "$result" != 0 ]; then
+		media_write_failed=1
+	fi
+	return "$result"
+}
+
+stop_process() {
+	local pid=$1 i
+
+	[ -n "$pid" ] || return 0
+	kill -INT "$pid" 2>/dev/null || true
+	kill -TERM "$pid" 2>/dev/null || true
+	for i in $(seq 1 5); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid" 2>/dev/null || true
+			return 0
+		fi
+		sleep 0.1
+	done
+	kill -KILL "$pid" 2>/dev/null || true
+	wait "$pid" 2>/dev/null || true
+}
+
+is_running() {
+	printf '%s\n' "$running" | grep -Fxq "$1"
+}
+
+read_jack() {
+	hp=$(amixer -c "$card" cget name='Headphone Jack' 2>/dev/null |
+		tail -n 1 | sed 's/.*values=//')
+	mic=$(amixer -c "$card" cget name='Headset Mic Jack' 2>/dev/null |
+		tail -n 1 | sed 's/.*values=//')
+	[ -n "$hp" ] || hp=unknown
+	[ -n "$mic" ] || mic=unknown
+	jack="$hp:$mic"
+}
+
+source_exists() {
+	pactl list short sources 2>/dev/null |
+		awk -v name="$1" '$2 == name { found = 1 } END { exit !found }'
+}
+
+node_exists() {
+	pw-cli ls Node 2>/dev/null |
+		grep -Fq "node.name = \"$1\""
+}
+
+apply_output_defaults() {
+	media_allowed || return 1
+	case "$jack" in
+	on:*) pactl set-default-sink "$headphone_sink" >/dev/null 2>&1 || true ;;
+	off:*) pactl set-default-sink "$speaker_sink" >/dev/null 2>&1 || true ;;
+	esac
+}
+
+apply_route() {
+	local choice=$1 speaker_on=$2
+
+	case "$choice" in
+	headphone)
+		ctl "Earpiece Switch" 0
+		ctl "RCV Mux" "Open"
+		ctl "HP Mux" "Audio Playback"
+		ctl "Headset Volume" "10,10"
+		ctl "Headphone Jack Switch" 1
+		;;
+	earpiece)
+		ctl "Headphone Jack Switch" 0
+		ctl "HP Mux" "Open"
+		ctl "RCV Mux" "Voice Playback"
+		ctl "Handset Volume" 18
+		ctl "Earpiece Switch" 1
+		;;
+	*)
+		ctl "Headphone Jack Switch" 0
+		ctl "Earpiece Switch" 0
+		ctl "HP Mux" "Open"
+		ctl "RCV Mux" "Open"
+		;;
+	esac
+
+	if [ "$speaker_on" = 1 ]; then
+		ctl "Lineout Volume" "18,18"
+		ctl "LOL Mux" "Playback"
+		ctl "Speaker Switch" 1
+	else
+		ctl "Speaker Switch" 0
+		ctl "LOL Mux" "Open"
+	fi
+}
+
+refresh_route() {
+	local profile default speaker_on choice route
+
+	if ! media_allowed; then
+		pause_media
+		return 1
+	fi
+	profile=$(pactl list cards 2>/dev/null |
+		sed -n 's/^[[:space:]]*Active Profile: //p' | head -n 1)
+	if [ "$profile" != "$applied_profile" ]; then
+		applied_profile=$profile
+		applied_route=
+	fi
+
+	default=$(pactl get-default-sink 2>/dev/null || true)
+	running=$(pactl list short sinks 2>/dev/null |
+		awk -F '\t' '$5 == "RUNNING" { print $2 }')
+
+	speaker_on=0
+	if [ "$default" = "$speaker_sink" ] || is_running "$speaker_sink"; then
+		speaker_on=1
+	fi
+
+	choice=
+	if [ "$hp" = on ] && is_running "$headphone_sink"; then
+		choice=headphone
+	fi
+	if is_running "$earpiece_sink"; then
+		if [ -z "$choice" ] || [ "$default" = "$earpiece_sink" ]; then
+			choice=earpiece
+		fi
+	fi
+	if [ -z "$choice" ]; then
+		case "$default" in
+		"$headphone_sink")
+			[ "$hp" = on ] && choice=headphone
+			;;
+		"$earpiece_sink")
+			choice=earpiece
+			;;
+		"$speaker_sink")
+			choice=speaker
+			;;
+		esac
+	fi
+	if [ -z "$choice" ]; then
+		if [ "$hp" = on ]; then
+			choice=headphone
+		else
+			choice=earpiece
+		fi
+	fi
+
+	route="$choice:$speaker_on"
+	if [ "$applied_route" != "$route" ]; then
+		media_write_failed=0
+		apply_route "$choice" "$speaker_on"
+		if [ "$media_write_failed" = 0 ]; then
+			applied_route=$route
+		else
+			applied_route=
+			return 1
+		fi
+	fi
+}
+
+set_headset_mic_path() {
+	case "$1" in
+	1)
+		ctl "Headset Mic Switch" 1
+		ctl "ADC_L_Mux" "Left Preamplifier"
+		ctl "PGA_L_Mux" "AIN1"
+		ctl "PGA1 Volume" 2
+		ctl "UL1_CH1 ADDA_UL_CH1" 1
+		ctl "UL1_CH2 ADDA_UL_CH2" 1
+		;;
+	0)
+		ctl "Headset Mic Switch" 0
+		ctl "ADC_L_Mux" "Idle"
+		;;
+	esac
+}
+
+stop_headset_loop() {
+	stop_process "$headset_loop_pid"
+	headset_loop_pid=
+	rm -f "$headset_pidfile"
+}
+
+cleanup_stale_headset_loop() {
+	local old=
+
+	if [ -f "$headset_pidfile" ]; then
+		old=$(cat "$headset_pidfile" 2>/dev/null || true)
+		case "$old" in
+		''|*[!0-9]*) ;;
+		*)
+			if kill -0 "$old" 2>/dev/null &&
+				tr '\0' ' ' <"/proc/$old/cmdline" 2>/dev/null |
+					grep -Fq "pw-loopback"; then
+				stop_process "$old"
+			fi
+			;;
+		esac
+		rm -f "$headset_pidfile"
+	fi
+}
+
+start_headset_loop() {
+	local i
+
+	media_allowed || return 1
+	if [ -n "$headset_loop_pid" ] &&
+		kill -0 "$headset_loop_pid" 2>/dev/null; then
+		return 0
+	fi
+	if source_exists "$headset_source"; then
+		return 0
+	fi
+	if ! node_exists "$hw_capture_node"; then
+		echo "pecm30-audio-jack: $hw_capture_node is not available" >&2
+		return 1
+	fi
+
+	pw-loopback -n "$headset_source" -c 1 -m "[ FL ]" \
+		-C "$hw_capture_node" \
+		-i "media.class=Stream/Input/Audio/Internal audio.position=[AUX0] stream.dont-remix=true node.passive=true node.dont-fallback=true" \
+		-o "media.class=Audio/Source node.name=$headset_source node.description=\"Built-in Audio Headset Microphone\" node.nick=\"Headset Microphone\" audio.position=[FL] audio.channels=1 node.virtual=false node.passive=true node.dont-fallback=true" \
+		>>"$headset_log" 2>&1 9<&- &
+	headset_loop_pid=$!
+	printf '%s\n' "$headset_loop_pid" >"$headset_pidfile"
+
+	for i in $(seq 1 20); do
+		if source_exists "$headset_source"; then
+			return 0
+		fi
+		if ! kill -0 "$headset_loop_pid" 2>/dev/null; then
+			break
+		fi
+		sleep 0.1
+	done
+
+	echo "pecm30-audio-jack: headset loopback did not create its source" >&2
+	stop_headset_loop
+	return 1
+}
+
+ensure_mic_state() {
+	if ! media_allowed; then
+		pause_media
+		return 1
+	fi
+	case "$mic" in
+	on)
+		set_headset_mic_path 1
+		if start_headset_loop; then
+			pactl set-default-source "$headset_source" >/dev/null 2>&1 || true
+		else
+			pactl set-default-source "$mic_source" >/dev/null 2>&1 || true
+		fi
+		;;
+	off)
+		stop_headset_loop
+		set_headset_mic_path 0
+		pactl set-default-source "$mic_source" >/dev/null 2>&1 || true
+		;;
+	esac
+}
+
+fifo=$runtime_dir/pecm30-audio-jack.$$.fifo
+mkdir -p "$runtime_dir"
+rm -f "$fifo"
+mkfifo -m 600 "$fifo" || exit 1
+
+sub_pid=
+start_subscription() {
+	pactl subscribe >"$fifo" 2>/dev/null 9<&- &
+	sub_pid=$!
+}
+
+cleanup() {
+	trap - EXIT INT TERM
+	stop_headset_loop
+	if [ -n "$sub_pid" ]; then
+		stop_process "$sub_pid"
+	fi
+	exec 3>&- 2>/dev/null || true
+	exec 9<&- 2>/dev/null || true
+	rm -f "$fifo"
+	exit 0
+}
+trap cleanup EXIT INT TERM
+
+cleanup_stale_headset_loop
+start_subscription
+exec 3<>"$fifo"
+
+read_jack
+applied_jack=$jack
+apply_output_defaults
+refresh_route
+ensure_mic_state
+last_resync=$SECONDS
+
+while :; do
+	event=
+	read -r -t 30 -u 3 event
+
+	if ! media_allowed; then
+		pause_media
+		continue
+	fi
+	if [ "$media_paused" = 1 ]; then
+		media_paused=0
+		applied_route=
+		applied_profile=
+		read_jack
+		applied_jack=$jack
+		apply_output_defaults
+		refresh_route
+		ensure_mic_state
+		last_resync=$SECONDS
+	fi
+
+	if ! kill -0 "$sub_pid" 2>/dev/null; then
+		start_subscription
+		refresh_route
+		last_resync=$SECONDS
+		continue
+	fi
+
+	case "$event" in
+	*" on sink "*|*" on source "*|*" on card "*|*" on server "*|*" on sink-input "*|*" on source-output "*)
+		# Ignore client events caused by our own status queries.
+		refresh_route
+		last_resync=$SECONDS
+		;;
+	esac
+
+	read_jack
+	if [ "$jack" != "$applied_jack" ]; then
+		applied_jack=$jack
+		apply_output_defaults
+		refresh_route
+		ensure_mic_state
+		last_resync=$SECONDS
+	elif [ $((SECONDS - last_resync)) -ge 30 ]; then
+		refresh_route
+		ensure_mic_state
+		last_resync=$SECONDS
+	fi
+done
